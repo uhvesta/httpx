@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import time
 import typing
 from base64 import b64encode
@@ -189,11 +190,21 @@ class DigestAuth(Auth):
         self._password = to_bytes(password)
         self._last_challenge: _DigestAuthChallenge | None = None
         self._nonce_count = 1
+        self._lock = threading.Lock()
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
-        if self._last_challenge:
+        sent_challenge: _DigestAuthChallenge | None = None
+        with self._lock:
+            if self._last_challenge:
+                sent_challenge = self._last_challenge
+                nonce_count = self._nonce_count
+                self._nonce_count += 1
+            else:
+                nonce_count = 0
+
+        if sent_challenge is not None:
             request.headers["Authorization"] = self._build_auth_header(
-                request, self._last_challenge
+                request, sent_challenge, nonce_count
             )
 
         response = yield request
@@ -211,11 +222,16 @@ class DigestAuth(Auth):
             # header, then we don't need to build an authenticated request.
             return
 
-        self._last_challenge = self._parse_challenge(request, response, auth_header)
-        self._nonce_count = 1
+        challenge = self._parse_challenge(request, response, auth_header)
+        with self._lock:
+            if self._last_challenge != challenge or sent_challenge == challenge:
+                self._last_challenge = challenge
+                self._nonce_count = 1
+            nonce_count = self._nonce_count
+            self._nonce_count += 1
 
         request.headers["Authorization"] = self._build_auth_header(
-            request, self._last_challenge
+            request, challenge, nonce_count
         )
         if response.cookies:
             Cookies(response.cookies).set_cookie_header(request=request)
@@ -253,7 +269,10 @@ class DigestAuth(Auth):
             raise ProtocolError(message, request=request) from exc
 
     def _build_auth_header(
-        self, request: Request, challenge: _DigestAuthChallenge
+        self,
+        request: Request,
+        challenge: _DigestAuthChallenge,
+        nonce_count: int | None = None,
     ) -> str:
         hash_func = self._ALGORITHM_TO_HASH_FUNCTION[challenge.algorithm.upper()]
 
@@ -267,9 +286,13 @@ class DigestAuth(Auth):
         # TODO: implement auth-int
         HA2 = digest(A2)
 
-        nc_value = b"%08x" % self._nonce_count
-        cnonce = self._get_client_nonce(self._nonce_count, challenge.nonce)
-        self._nonce_count += 1
+        if nonce_count is None:
+            with self._lock:
+                nonce_count = self._nonce_count
+                self._nonce_count += 1
+
+        nc_value = b"%08x" % nonce_count
+        cnonce = self._get_client_nonce(nonce_count, challenge.nonce)
 
         HA1 = digest(A1)
         if challenge.algorithm.lower().endswith("-sess"):

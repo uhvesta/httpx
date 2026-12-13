@@ -770,3 +770,103 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+class ReplayCheckingDigestApp:
+    def __init__(self, nonce: str = "fixed-server-nonce") -> None:
+        self._nonce = nonce
+        self._lock = threading.Lock()
+        self.seen_nc: set[tuple[str, str]] = set()
+        self.duplicates: list[tuple[str, str]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        auth_header = request.headers.get("Authorization")
+        if auth_header and auth_header.startswith("Digest "):
+            fields = parse_keqv_list(auth_header[len("Digest ") :].split(", "))
+            key = (fields["nonce"], fields["nc"])
+            with self._lock:
+                if key in self.seen_nc:
+                    self.duplicates.append(key)
+                    return self._challenge()
+                self.seen_nc.add(key)
+            return httpx.Response(200, json={"auth": auth_header})
+        return self._challenge()
+
+    def _challenge(self) -> httpx.Response:
+        header = (
+            'Digest realm="httpx@example.org", '
+            f'nonce="{self._nonce}", qop="auth", '
+            'opaque="ee6378f3ee14ebfd2fff54b70a91a7c9390518047f242ab2271380db0e14bda1", '
+            'algorithm="SHA-256", stale="FALSE"'
+        )
+        return httpx.Response(401, headers={"www-authenticate": header})
+
+
+def test_digest_auth_concurrent_threads() -> None:
+    """
+    DigestAuth must not reuse nonce counts (nc) when a Client is shared across threads.
+    """
+    url = "https://example.org/"
+    auth = httpx.DigestAuth(username="user", password="password123")
+    app = ReplayCheckingDigestApp()
+
+    errors: list[BaseException] = []
+    responses: list[httpx.Response] = []
+    lock = threading.Lock()
+
+    def worker(client: httpx.Client) -> None:
+        try:
+            for _ in range(3):
+                resp = client.get(url)
+                with lock:
+                    responses.append(resp)
+        except BaseException as exc:  # pragma: no cover
+            with lock:
+                errors.append(exc)
+
+    with httpx.Client(transport=httpx.MockTransport(app), auth=auth) as client:
+        # Establish initial challenge first, then race on subsequent nc increments.
+        initial = client.get(url)
+        assert initial.status_code == 200
+
+        threads = [threading.Thread(target=worker, args=(client,)) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert not errors
+    assert not app.duplicates
+    assert len(responses) == 12
+    assert all(r.status_code == 200 for r in responses)
+
+
+@pytest.mark.anyio
+async def test_digest_auth_concurrent_async() -> None:
+    """
+    Concurrent async requests sharing DigestAuth must not reset nonce counts when
+    overlapping initial 401 responses arrive for the same challenge.
+    """
+    url = "https://example.org/"
+    auth = httpx.DigestAuth(username="user", password="password123")
+    app = ReplayCheckingDigestApp()
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        await anyio.lowlevel.checkpoint()
+        return app(request)
+
+    responses: list[httpx.Response] = []
+
+    async def worker(client: httpx.AsyncClient) -> None:
+        responses.append(await client.get(url))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(async_handler), auth=auth
+    ) as client:
+        async with anyio.create_task_group() as tg:
+            for _ in range(4):
+                tg.start_soon(worker, client)
+
+    assert not app.duplicates
+    assert len(responses) == 4
+    assert all(r.status_code == 200 for r in responses)

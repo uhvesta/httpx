@@ -5,6 +5,7 @@ import datetime
 import email.message
 import json as jsonlib
 import re
+import threading
 import typing
 import urllib.request
 from collections.abc import Mapping
@@ -1082,6 +1083,7 @@ class Cookies(typing.MutableMapping[str, str]):
     """
 
     def __init__(self, cookies: CookieTypes | None = None) -> None:
+        self._lock = threading.RLock()
         if cookies is None or isinstance(cookies, dict):
             self.jar = CookieJar()
             if isinstance(cookies, dict):
@@ -1093,10 +1095,18 @@ class Cookies(typing.MutableMapping[str, str]):
                 self.set(key, value)
         elif isinstance(cookies, Cookies):
             self.jar = CookieJar()
-            for cookie in cookies.jar:
+            for cookie in cookies._snapshot():
                 self.jar.set_cookie(cookie)
         else:
             self.jar = cookies
+
+    def _get_lock(self) -> threading.RLock:
+        lock = getattr(self.jar, "_cookies_lock", None)
+        return lock if lock is not None else self._lock
+
+    def _snapshot(self) -> list[Cookie]:
+        with self._get_lock():
+            return list(self.jar)
 
     def extract_cookies(self, response: Response) -> None:
         """
@@ -1105,14 +1115,16 @@ class Cookies(typing.MutableMapping[str, str]):
         urllib_response = self._CookieCompatResponse(response)
         urllib_request = self._CookieCompatRequest(response.request)
 
-        self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore
+        with self._get_lock():
+            self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore
 
     def set_cookie_header(self, request: Request) -> None:
         """
         Sets an appropriate 'Cookie:' HTTP header on the `Request`.
         """
         urllib_request = self._CookieCompatRequest(request)
-        self.jar.add_cookie_header(urllib_request)
+        with self._get_lock():
+            self.jar.add_cookie_header(urllib_request)
 
     def set(self, name: str, value: str, domain: str = "", path: str = "/") -> None:
         """
@@ -1138,7 +1150,8 @@ class Cookies(typing.MutableMapping[str, str]):
             "rfc2109": False,
         }
         cookie = Cookie(**kwargs)  # type: ignore
-        self.jar.set_cookie(cookie)
+        with self._get_lock():
+            self.jar.set_cookie(cookie)
 
     def get(  # type: ignore
         self,
@@ -1152,14 +1165,15 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to retrieve.
         """
         value = None
-        for cookie in self.jar:
-            if cookie.name == name:
-                if domain is None or cookie.domain == domain:
-                    if path is None or cookie.path == path:
-                        if value is not None:
-                            message = f"Multiple cookies exist with name={name}"
-                            raise CookieConflict(message)
-                        value = cookie.value
+        with self._get_lock():
+            for cookie in self.jar:
+                if cookie.name == name:
+                    if domain is None or cookie.domain == domain:
+                        if path is None or cookie.path == path:
+                            if value is not None:
+                                message = f"Multiple cookies exist with name={name}"
+                                raise CookieConflict(message)
+                            value = cookie.value
 
         if value is None:
             return default
@@ -1175,19 +1189,21 @@ class Cookies(typing.MutableMapping[str, str]):
         Delete a cookie by name. May optionally include domain and path
         in order to specify exactly which cookie to delete.
         """
-        if domain is not None and path is not None:
-            return self.jar.clear(domain, path, name)
+        with self._get_lock():
+            if domain is not None and path is not None:
+                self.jar.clear(domain, path, name)
+                return
 
-        remove = [
-            cookie
-            for cookie in self.jar
-            if cookie.name == name
-            and (domain is None or cookie.domain == domain)
-            and (path is None or cookie.path == path)
-        ]
+            remove = [
+                cookie
+                for cookie in self.jar
+                if cookie.name == name
+                and (domain is None or cookie.domain == domain)
+                and (path is None or cookie.path == path)
+            ]
 
-        for cookie in remove:
-            self.jar.clear(cookie.domain, cookie.path, cookie.name)
+            for cookie in remove:
+                self.jar.clear(cookie.domain, cookie.path, cookie.name)
 
     def clear(self, domain: str | None = None, path: str | None = None) -> None:
         """
@@ -1200,12 +1216,14 @@ class Cookies(typing.MutableMapping[str, str]):
         if path is not None:
             assert domain is not None
             args.append(path)
-        self.jar.clear(*args)
+        with self._get_lock():
+            self.jar.clear(*args)
 
     def update(self, cookies: CookieTypes | None = None) -> None:  # type: ignore
-        cookies = Cookies(cookies)
-        for cookie in cookies.jar:
-            self.jar.set_cookie(cookie)
+        other_cookies = Cookies(cookies)._snapshot()
+        with self._get_lock():
+            for cookie in other_cookies:
+                self.jar.set_cookie(cookie)
 
     def __setitem__(self, name: str, value: str) -> None:
         return self.set(name, value)
@@ -1220,23 +1238,28 @@ class Cookies(typing.MutableMapping[str, str]):
         return self.delete(name)
 
     def __len__(self) -> int:
-        return len(self.jar)
+        with self._get_lock():
+            return len(self.jar)
 
     def __iter__(self) -> typing.Iterator[str]:
-        return (cookie.name for cookie in self.jar)
+        with self._get_lock():
+            names = [cookie.name for cookie in self.jar]
+        return iter(names)
 
     def __bool__(self) -> bool:
-        for _ in self.jar:
-            return True
+        with self._get_lock():
+            for _ in self.jar:
+                return True
         return False
 
     def __repr__(self) -> str:
-        cookies_repr = ", ".join(
-            [
-                f"<Cookie {cookie.name}={cookie.value} for {cookie.domain} />"
-                for cookie in self.jar
-            ]
-        )
+        with self._get_lock():
+            cookies_repr = ", ".join(
+                [
+                    f"<Cookie {cookie.name}={cookie.value} for {cookie.domain} />"
+                    for cookie in self.jar
+                ]
+            )
 
         return f"<Cookies[{cookies_repr}]>"
 
